@@ -84,13 +84,19 @@ class MockConnection:
     def __init__(self, *args, **kwargs):
         self.cursor_factory = kwargs.pop("cursor_factory", None)
 
-    def cursor(self):
-        if self.cursor_factory:
-            return self.cursor_factory(self)
+    def cursor(self, name=None, cursor_factory=None):
+        cursor_factory = cursor_factory or self.cursor_factory
+        if cursor_factory:
+            return cursor_factory(self)
         return MockCursor()
 
     def get_dsn_parameters(self):  # pylint: disable=no-self-use
         return {"dbname": "test"}
+
+
+def mock_connect(*args, **kwargs):
+    connection_factory = kwargs.pop("connection_factory", None) or MockConnection
+    return connection_factory(*args, **kwargs)
 
 
 class MockConnectionInfo:
@@ -108,15 +114,18 @@ class TestPostgresqlIntegration(TestBase):  # pylint: disable=too-many-public-me
     def setUp(self):
         super().setUp()
         self.cursor_mock = mock.patch("opentelemetry.instrumentation.psycopg2.pg_cursor", MockCursor)
-        self.connection_mock = mock.patch("psycopg2.connect", MockConnection)
+        self.pg_connection_mock = mock.patch("opentelemetry.instrumentation.psycopg2.PgConnection", MockConnection)
+        self.connection_mock = mock.patch("psycopg2.connect", mock_connect)
 
         self.cursor_mock.start()
+        self.pg_connection_mock.start()
         self.connection_mock.start()
 
     def tearDown(self):
         super().tearDown()
         self.memory_exporter.clear()
         self.cursor_mock.stop()
+        self.pg_connection_mock.stop()
         self.connection_mock.stop()
         with self.disable_logging():
             Psycopg2Instrumentor().uninstrument()
@@ -149,6 +158,52 @@ class TestPostgresqlIntegration(TestBase):  # pylint: disable=too-many-public-me
 
         spans_list = self.memory_exporter.get_finished_spans()
         self.assertEqual(len(spans_list), 1)
+
+    def test_instrumentor_with_cursor_factory_in_cursor_call(self):
+        Psycopg2Instrumentor().instrument()
+
+        cnx = psycopg2.connect(database="test")
+        cursor = cnx.cursor(cursor_factory=MockCursor)
+        cursor.execute("SELECT * FROM test")
+
+        self.assertIsInstance(cursor, MockCursor)
+        self.assertEqual(len(self.memory_exporter.get_finished_spans()), 1)
+
+    def test_instrumentor_with_positional_cursor_factory_in_cursor_call(self):
+        Psycopg2Instrumentor().instrument()
+
+        cnx = psycopg2.connect(database="test")
+        cursor = cnx.cursor(None, MockCursor)
+        cursor.execute("SELECT * FROM test")
+
+        self.assertIsInstance(cursor, MockCursor)
+        self.assertEqual(len(self.memory_exporter.get_finished_spans()), 1)
+
+    def test_instrumentor_with_custom_connection_factory(self):
+        class CustomConnection(MockConnection):
+            pass
+
+        Psycopg2Instrumentor().instrument()
+
+        cnx = psycopg2.connect(database="test", connection_factory=CustomConnection)
+        cursor = cnx.cursor(cursor_factory=MockCursor)
+        cursor.execute("SELECT * FROM test")
+
+        self.assertIsInstance(cnx, CustomConnection)
+        self.assertEqual(len(self.memory_exporter.get_finished_spans()), 1)
+
+    def test_cursor_factory_in_cursor_call_is_reused_and_not_traced_twice(self):
+        Psycopg2Instrumentor().instrument()
+
+        cnx = psycopg2.connect(database="test")
+        first = cnx.cursor(cursor_factory=MockCursor)
+        second = cnx.cursor(cursor_factory=MockCursor)
+        self.assertIs(type(first), type(second))
+
+        # An already traced factory must not be wrapped again
+        cursor = cnx.cursor(cursor_factory=cnx.cursor_factory)
+        cursor.execute("SELECT * FROM test")
+        self.assertEqual(len(self.memory_exporter.get_finished_spans()), 1)
 
     def test_span_name(self):
         Psycopg2Instrumentor().instrument()

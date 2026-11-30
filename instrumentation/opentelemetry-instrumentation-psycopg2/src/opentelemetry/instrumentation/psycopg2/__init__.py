@@ -184,6 +184,9 @@ from typing import Any
 
 import psycopg2
 from psycopg2.extensions import (
+    connection as PgConnection,  # pylint: disable=no-name-in-module
+)
+from psycopg2.extensions import (
     cursor as pg_cursor,  # pylint: disable=no-name-in-module
 )
 from psycopg2.sql import Composed  # pylint: disable=no-name-in-module
@@ -199,11 +202,6 @@ from opentelemetry.instrumentation.psycopg2.package import (
 from opentelemetry.instrumentation.psycopg2.version import __version__
 
 _logger = logging.getLogger(__name__)
-
-if typing.TYPE_CHECKING:
-    from psycopg2.extensions import (  # pylint: disable=no-name-in-module
-        connection as PgConnection,
-    )
 
 
 class Psycopg2Instrumentor(BaseInstrumentor):
@@ -340,6 +338,14 @@ class DatabaseApiIntegration(dbapi.DatabaseApiIntegration):
         if base_cursor_factory:
             new_factory_kwargs["base_factory"] = base_cursor_factory
         kwargs["cursor_factory"] = _new_cursor_factory(**new_factory_kwargs)
+        # Wrap the connection class too, so that a cursor_factory passed to
+        # connection.cursor() is also traced. Skip it when connection_factory
+        # is given positionally, to avoid passing it twice.
+        if len(args) < 2:
+            kwargs["connection_factory"] = _new_connection_factory(
+                db_api=self,
+                base_factory=kwargs.pop("connection_factory", None),
+            )
         connection = connect_method(*args, **kwargs)
         self.get_connection_attributes(connection)
         return connection
@@ -398,6 +404,8 @@ def _new_cursor_factory(
     _cursor_tracer = CursorTracer(db_api)
 
     class TracedCursorFactory(base_factory):
+        _otel_traced = True
+
         def execute(self, *args, **kwargs):
             return _cursor_tracer.traced_execution(self, super().execute, *args, **kwargs)
 
@@ -408,3 +416,33 @@ def _new_cursor_factory(
             return _cursor_tracer.traced_execution(self, super().callproc, *args, **kwargs)
 
     return TracedCursorFactory
+
+
+def _new_connection_factory(
+    db_api: dbapi.DatabaseApiIntegration,
+    base_factory: type[PgConnection] | None = None,
+):
+    base_factory = base_factory or PgConnection
+    # One traced class per cursor factory, so repeated cursor() calls
+    # reuse the same class instead of creating a new one each time.
+    traced_cursor_factories: dict[type, type] = {}
+
+    def _traced(cursor_factory: type) -> type:
+        if getattr(cursor_factory, "_otel_traced", False):
+            return cursor_factory
+        traced = traced_cursor_factories.get(cursor_factory)
+        if traced is None:
+            traced = _new_cursor_factory(db_api=db_api, base_factory=cursor_factory)
+            traced_cursor_factories[cursor_factory] = traced
+        return traced
+
+    class TracedConnectionFactory(base_factory):
+        def cursor(self, *args, **kwargs):
+            # cursor(name=None, cursor_factory=None, ...)
+            if len(args) >= 2 and args[1] is not None:
+                args = (args[0], _traced(args[1]), *args[2:])
+            elif kwargs.get("cursor_factory") is not None:
+                kwargs["cursor_factory"] = _traced(kwargs["cursor_factory"])
+            return super().cursor(*args, **kwargs)
+
+    return TracedConnectionFactory
