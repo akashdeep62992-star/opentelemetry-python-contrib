@@ -28,6 +28,7 @@ from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from opentelemetry.sdk.metrics.export import (
     HistogramDataPoint,
 )
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
 from opentelemetry.semconv._incubating.attributes.http_attributes import (
     HTTP_FLAVOR,
@@ -403,19 +404,37 @@ async def test_excluded_urls(test_base: TestBase, aiohttp_server, monkeypatch, e
     AioHttpServerInstrumentor().uninstrument()
 
 
+class _AlternatingIdGenerator(RandomIdGenerator):
+    """Generates trace ids that TraceIdRatioBased(0.5) alternately samples and drops"""
+
+    def __init__(self):
+        self._count = 0
+
+    def generate_trace_id(self) -> int:
+        self._count += 1
+        if self._count % 2:
+            # the lower 64 bits are below the 0.5 sampling bound
+            return self._count
+        # the lower 64 bits are above the 0.5 sampling bound
+        return (self._count << 64) | TraceIdRatioBased.TRACE_ID_LIMIT
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tracer",
-    [TestBase().create_tracer_provider(sampler=ParentBased(TraceIdRatioBased(0.05)))],
+    [
+        TestBase().create_tracer_provider(
+            sampler=ParentBased(TraceIdRatioBased(0.5)),
+            id_generator=_AlternatingIdGenerator(),
+        )
+    ],
 )
 async def test_non_global_tracer_provider(
     tracer,
     server_fixture,
     aiohttp_client,
 ):
-    n_requests = 1000
-    collection_ratio = 0.05
-    n_expected_trace_ids = n_requests * collection_ratio
+    n_requests = 10
 
     _, memory_exporter = tracer
     server, _ = server_fixture
@@ -426,8 +445,13 @@ async def test_non_global_tracer_provider(
     for _ in range(n_requests):
         await client.get("/test-path")
 
+    # the sampler of the non-global tracer provider keeps every other trace
     trace_ids = {span.context.trace_id for span in memory_exporter.get_finished_spans() if span.context is not None}
-    assert 0.5 * n_expected_trace_ids <= len(trace_ids) <= 1.5 * n_expected_trace_ids
+    assert len(trace_ids) == n_requests // 2
+    assert all(
+        trace_id & TraceIdRatioBased.TRACE_ID_LIMIT < TraceIdRatioBased.get_bound_for_rate(0.5)
+        for trace_id in trace_ids
+    )
 
 
 @pytest.mark.asyncio
